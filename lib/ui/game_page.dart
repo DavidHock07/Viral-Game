@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../audio/sound.dart';
 import '../game/game_state.dart';
 import '../game/models.dart';
 import 'board_painter.dart';
@@ -22,8 +23,13 @@ class _GamePageState extends State<GamePage>
     with SingleTickerProviderStateMixin {
   final GameState gs = GameState();
   final math.Random rng = math.Random();
+  final SoundEngine sound = SoundEngine();
   final List<Particle> particles = [];
   final List<ScorePopup> popups = [];
+
+  // Odometer: displayed score eases up toward the real score (slot-machine roll).
+  double _shownScore = 0;
+  double _scorePulse = 0;
 
   late final AnimationController _ctrl;
   final Stopwatch _clock = Stopwatch();
@@ -55,6 +61,7 @@ class _GamePageState extends State<GamePage>
   void initState() {
     super.initState();
     _loadBest();
+    sound.init();
     _ctrl = AnimationController(vsync: this, duration: const Duration(days: 1))
       ..addListener(_onTick);
     _clock.start();
@@ -64,6 +71,7 @@ class _GamePageState extends State<GamePage>
   @override
   void dispose() {
     _ctrl.dispose();
+    sound.dispose();
     super.dispose();
   }
 
@@ -133,6 +141,14 @@ class _GamePageState extends State<GamePage>
           );
 
     if (_comboFlash > 0) _comboFlash = math.max(0, _comboFlash - dt * 1.6);
+
+    // Odometer: roll the displayed score up toward the true score.
+    final target = gs.score.toDouble();
+    if (_shownScore != target) {
+      _shownScore += (target - _shownScore) * math.min(1.0, dt * 7);
+      if ((_shownScore - target).abs() < 0.6) _shownScore = target;
+    }
+    if (_scorePulse > 0) _scorePulse = math.max(0, _scorePulse - dt * 2.2);
   }
 
   void _updatePhase(double dt) {
@@ -144,14 +160,21 @@ class _GamePageState extends State<GamePage>
           _phaseTimer = 0.06;
           _waveCombo = 1;
           _peakCombo = 1;
+          sound.land(); // block just settled into the stack
         }
         break;
       case Phase.resolving:
         _phaseTimer -= dt;
         if (_phaseTimer <= 0) {
+          final prevHighest = gs.highestTierReached;
           final result = gs.resolveWave(_waveCombo);
           if (result.hasMerges) {
             _applyMergeJuice(result.merges);
+            // A brand-new top tier (or hitting the golden 8) is a jackpot.
+            final topTier = _maxNewTier(result.merges);
+            if (gs.highestTierReached > prevHighest || topTier >= kMaxTier) {
+              sound.jackpot();
+            }
             _peakCombo = math.max(_peakCombo, _waveCombo);
             _waveCombo++;
             _phaseTimer = 0.22; // let gravity settle before next wave
@@ -163,6 +186,7 @@ class _GamePageState extends State<GamePage>
               phase = Phase.gameOver;
               _saveBest();
               _heavy();
+              sound.gameOver();
             }
           }
         }
@@ -196,14 +220,25 @@ class _GamePageState extends State<GamePage>
     final combo = _waveCombo;
     _shakeMag = math.min(
         22, _shakeMag + 3 + combo * 2.2 + math.min(10, totalPoints / 260));
+    _scorePulse = 1.0;
 
+    sound.merge(combo);
     if (combo >= 2) {
       _comboFlash = 1.0;
       _comboFlashText = 'COMBO x$combo';
+      sound.combo(combo);
       _medium();
     } else {
       _light();
     }
+  }
+
+  int _maxNewTier(List<MergeEvent> merges) {
+    int t = 0;
+    for (final m in merges) {
+      if (m.newTier > t) t = m.newTier;
+    }
+    return t;
   }
 
   // ---- Input --------------------------------------------------------------
@@ -239,6 +274,7 @@ class _GamePageState extends State<GamePage>
     if (placed == null) return;
     phase = Phase.dropping;
     _phaseTimer = 0.16;
+    sound.drop();
     _light();
   }
 
@@ -259,12 +295,15 @@ class _GamePageState extends State<GamePage>
   // ---- Flow ---------------------------------------------------------------
 
   void _startGame() {
+    sound.button();
     setState(() {
       gs.reset();
       particles.clear();
       popups.clear();
       _shakeMag = 0;
       _comboFlash = 0;
+      _shownScore = 0;
+      _scorePulse = 0;
       hoverCol = -1;
       phase = Phase.playing;
     });
@@ -360,11 +399,13 @@ class _GamePageState extends State<GamePage>
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _statBlock('SCORE', '${gs.score}', const Color(0xFF22D3EE)),
+              _scoreBlock(),
               const SizedBox(width: 14),
               _statBlock('BEST', '${gs.best}', const Color(0xFFFACC15)),
               const Spacer(),
-              _nextPreview(),
+              _queuePreview(),
+              const SizedBox(width: 6),
+              _soundButton(),
             ],
           ),
         ),
@@ -398,13 +439,44 @@ class _GamePageState extends State<GamePage>
     );
   }
 
-  Widget _nextPreview() {
-    final color = gs.nextRainbow ? Colors.white : Color(kTierColors[gs.nextTier]);
+  Widget _scoreBlock() {
+    const color = Color(0xFF22D3EE);
+    final pulse = Curves.easeOut.transform(_scorePulse.clamp(0.0, 1.0));
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          'SCORE',
+          style: TextStyle(
+            color: color.withOpacity(0.8),
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.5,
+          ),
+        ),
+        Transform.scale(
+          alignment: Alignment.centerLeft,
+          scale: 1.0 + 0.12 * pulse,
+          child: Text(
+            '${_shownScore.round()}',
+            style: TextStyle(
+              color: Color.lerp(Colors.white, const Color(0xFFFACC15), pulse),
+              fontSize: 26,
+              fontWeight: FontWeight.w900,
+              shadows: [Shadow(color: color, blurRadius: 12 + 14 * pulse)],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _queuePreview() {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         Text(
-          'NEXT',
+          'JETZT · NEXT',
           style: TextStyle(
             color: Colors.white.withOpacity(0.6),
             fontSize: 12,
@@ -413,33 +485,43 @@ class _GamePageState extends State<GamePage>
           ),
         ),
         const SizedBox(height: 4),
-        Container(
-          width: 40,
-          height: 40,
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Color.lerp(color, Colors.white, 0.35)!,
-                color,
-                Color.lerp(color, Colors.black, 0.28)!,
-              ],
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            // The block that drops NOW — larger, emphasised.
+            _QueueBlock(
+              tier: gs.currentTier,
+              rainbow: gs.currentRainbow,
+              size: 46,
+              emphasize: true,
             ),
-            borderRadius: BorderRadius.circular(10),
-            boxShadow: [BoxShadow(color: color.withOpacity(0.6), blurRadius: 12)],
-          ),
-          alignment: Alignment.center,
-          child: Text(
-            gs.nextRainbow ? '★' : '${gs.nextTier}',
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.w900,
-              fontSize: 18,
+            const SizedBox(width: 8),
+            // The one queued after it — smaller.
+            _QueueBlock(
+              tier: gs.nextTier,
+              rainbow: gs.nextRainbow,
+              size: 34,
+              emphasize: false,
             ),
-          ),
+          ],
         ),
       ],
+    );
+  }
+
+  Widget _soundButton() {
+    return GestureDetector(
+      onTap: () => setState(() => sound.toggle()),
+      behavior: HitTestBehavior.opaque,
+      child: Padding(
+        padding: const EdgeInsets.only(top: 14, left: 2),
+        child: Icon(
+          sound.enabled ? Icons.volume_up_rounded : Icons.volume_off_rounded,
+          color: Colors.white.withOpacity(0.55),
+          size: 22,
+        ),
+      ),
     );
   }
 
@@ -714,6 +796,149 @@ class _PlayButton extends StatelessWidget {
             fontSize: 22,
             fontWeight: FontWeight.w900,
             letterSpacing: 2,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// A queued block in the HUD. Idles with a gentle breathing glow, and when its
+/// value changes the new block drops in from above with a soft bounce and a
+/// quick shine — clean and premium, no slot-machine flicker.
+class _QueueBlock extends StatefulWidget {
+  final int tier;
+  final bool rainbow;
+  final double size;
+  final bool emphasize;
+
+  const _QueueBlock({
+    required this.tier,
+    required this.rainbow,
+    required this.size,
+    required this.emphasize,
+  });
+
+  @override
+  State<_QueueBlock> createState() => _QueueBlockState();
+}
+
+class _QueueBlockState extends State<_QueueBlock>
+    with TickerProviderStateMixin {
+  // One-shot "new block drops in" transition.
+  late final AnimationController _enter;
+  // Slow continuous breathing glow.
+  late final AnimationController _idle;
+
+  @override
+  void initState() {
+    super.initState();
+    _enter = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 420),
+    )..addListener(_repaint);
+    _idle = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 2200),
+    )..addListener(_repaint);
+    _idle.repeat(reverse: true);
+    _enter.value = 1.0; // start settled
+  }
+
+  void _repaint() => setState(() {});
+
+  @override
+  void didUpdateWidget(covariant _QueueBlock old) {
+    super.didUpdateWidget(old);
+    if (widget.tier != old.tier || widget.rainbow != old.rainbow) {
+      _enter.forward(from: 0);
+    }
+  }
+
+  @override
+  void dispose() {
+    _enter.dispose();
+    _idle.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.size;
+    final color = widget.rainbow ? Colors.white : Color(kTierColors[widget.tier]);
+
+    // Enter transition: drop in from above with an easeOutBack bounce.
+    final e = Curves.easeOutBack.transform(_enter.value.clamp(0.0, 1.0));
+    final dropY = (1 - e) * -s * 0.55;
+    final scale = 0.72 + 0.28 * e;
+    // Bright shine that flashes across the block as it lands, then fades.
+    final shine = (1 - _enter.value).clamp(0.0, 1.0);
+
+    // Idle breathing: subtle glow + scale pulse (a touch stronger when emphasised).
+    final breath = math.sin(_idle.value * math.pi * 2) * 0.5 + 0.5; // 0..1
+    final baseGlow = widget.emphasize ? 0.5 : 0.32;
+    final glow = baseGlow + 0.22 * breath * (widget.emphasize ? 1.0 : 0.6);
+    final idleScale = 1.0 + (widget.emphasize ? 0.03 : 0.015) * breath;
+
+    return Transform.translate(
+      offset: Offset(0, dropY),
+      child: Transform.scale(
+        scale: scale * idleScale,
+        child: Container(
+          width: s,
+          height: s,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Color.lerp(color, Colors.white, 0.35)!,
+                color,
+                Color.lerp(color, Colors.black, 0.28)!,
+              ],
+            ),
+            borderRadius: BorderRadius.circular(s * 0.24),
+            border: widget.emphasize
+                ? Border.all(color: Colors.white.withOpacity(0.5), width: 1.5)
+                : null,
+            boxShadow: [
+              BoxShadow(
+                color: color.withOpacity(glow.clamp(0.0, 1.0)),
+                blurRadius: (widget.emphasize ? 16 : 11) + 8 * breath,
+              ),
+            ],
+          ),
+          alignment: Alignment.center,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Text(
+                widget.rainbow ? '★' : '${widget.tier}',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w900,
+                  fontSize: s * 0.44,
+                  shadows: const [Shadow(color: Colors.black38, blurRadius: 3)],
+                ),
+              ),
+              // Landing shine overlay.
+              if (shine > 0.01)
+                Positioned.fill(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(s * 0.24),
+                      gradient: LinearGradient(
+                        begin: Alignment.topLeft,
+                        end: Alignment.bottomRight,
+                        colors: [
+                          Colors.white.withOpacity(0.7 * shine),
+                          Colors.white.withOpacity(0.0),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
       ),
